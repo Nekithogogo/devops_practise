@@ -310,3 +310,50 @@ sed -i "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=$(openssl rand -hex 16)/" .env
 ```
 
 `sudo nginx -t && sudo systemctl reload nginx`. Статический ресурс `/` сохранён, приложение — `https://devops.local/app/`.
+
+## 10. Ansible
+
+**Расположение проекта:** каталог `ansible/` этого репозитория. Управляющий узел — хост (WSL,
+`~/devops-course-2026`, вне `/mnt/c`: на Windows-диске `ansible.cfg` игнорируется из-за world-writable
+прав). Управляемый узел — `devops-vm` (`192.168.56.101`, Host-only, SSH на порту 22). Коллекции:
+`ansible-galaxy collection install -r ansible/requirements.yml` (ansible.posix 1.6.2,
+community.docker 4.5.0, community.general 9.5.0).
+
+**Inventory и учётные записи:**
+
+| Файл | Пользователь | Аутентификация | Назначение |
+|---|---|---|---|
+| `inventory/bootstrap.ini` | `student` | SSH по паролю, sudo по паролю (`--ask-pass --ask-become-pass`, нужен sshpass) | первичный запуск на чистой VM |
+| `inventory/prod.ini` | `devops` | ключ `~/.ssh/devops_vm`, sudo NOPASSWD | все повторные запуски; `ansible.cfg` указывает на него |
+
+Переменные в `group_vars/all.yml`: `app_image=ghcr.io/nekithogogo/devops-ci-app`,
+`app_tag=f4f0db109dfaf4682c9e08367d945336febe2f2e` (полный SHA зелёного коммита из ПР № 10),
+`app_container_name=devops-ci-app`, порты `127.0.0.1:5000 -> 5000`. Образ опубликован в GHCR
+(пакет привязан к репозиторию devops-ci-app) и доступен на чтение публично.
+
+**Роли** (`site.yml`, hosts `vm`, `become: true`):
+
+| Роль | Ответственность |
+|---|---|
+| `base` | проверка платформы (Ubuntu 24.04/26.04 amd64), базовые пакеты, официальный репозиторий Docker (deb822), Docker Engine, служба docker |
+| `ssh` | пользователь `devops`, его ключ и NOPASSWD-sudoers, hardening sshd (`00-ansible-hardening.conf`: no root/password), UFW: allow 22, 80 |
+| `nginx` | пакет nginx, vhost reverse proxy `devops-ci-app.conf.j2` на `127.0.0.1:5000`, отключение default-сайта, reload через handler с `nginx -t` |
+| `app` | `docker pull` образа по SHA, контейнер `devops-ci-app` (`restart: unless-stopped`), ожидание `/health` |
+
+**Порядок запуска:**
+
+```bash
+cd ~/devops-course-2026/ansible
+# первичный запуск на чистой VM (интерактивно: пароль SSH и sudo student)
+ansible-playbook -i inventory/bootstrap.ini site.yml --ask-pass --ask-become-pass
+# повторные запуски (неинтерактивно, по ключу devops)
+ansible all -m ping
+ansible-playbook site.yml
+# read-only аудит результата: дважды, ожидается changed=0
+ansible-playbook verify.yml
+```
+
+`verify.yml` ничего не меняет: assert по `sshd -T` (`passwordauthentication no`,
+`permitrootlogin no`), `State.Running` контейнера `devops-ci-app` и ответу
+`{"status":"ok"}` на `http://127.0.0.1:5000/health`. Доступ снаружи — через Nginx:
+`curl http://192.168.56.101/`.
